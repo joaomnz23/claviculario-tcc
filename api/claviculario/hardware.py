@@ -307,7 +307,9 @@ def totem_mode(session, data):
     session.mode = mode
     session.selected_keys = ""
     # Devolver abre a porta na hora; retirar só abre no "pegar".
-    session.door_open = mode == "return"
+    # Trocar de modo nunca fecha a porta: ela só fecha ao encerrar a sessão.
+    if mode == "return":
+        session.door_open = True
     session.last_activity_at = utc_now()
     db.session.commit()
     return totem_payload(session)
@@ -316,6 +318,12 @@ def totem_mode(session, data):
 @bp.post("/api/totem/take")
 @with_session
 def totem_take(session, data):
+    if session.door_open:
+        # Porta já aberta: ignora o pedido. A porta não fecha nem reabre,
+        # então o ESP32 não move o motor.
+        session.last_activity_at = utc_now()
+        db.session.commit()
+        return totem_payload(session)
     ids = data.get("key_ids")
     if not isinstance(ids, list) or not ids or not all(type(i) is int for i in ids):
         return fail("key_ids deve ser uma lista de números.")

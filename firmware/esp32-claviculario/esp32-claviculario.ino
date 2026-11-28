@@ -1,9 +1,12 @@
 /*
- * Claviculario - firmware ESP32 (fatia 4: reeds e LEDs, sistema completo)
+ * Claviculario - firmware ESP32 (reeds + LEDs no Arduino Micro)
  *
  *  - Cartao lido: POST /api/device/card (a API abre ou encerra a sessao).
  *  - A cada 1 s: GET /api/device/poll. A porta segue o campo "door" e os
- *    4 LEDs seguem o campo "leds" (cor e piscar calculados pela API).
+ *    LEDs seguem o campo "leds" (cor e piscar calculados pela API).
+ *  - Os LEDs ficam no ARDUINO MICRO: o ESP32 manda a cor de cada LED por um
+ *    fio serial (GPIO 27 -> pino 0 do Micro), a cada 200 ms, no formato
+ *    "L:xxxx\n" (o = apagado, r, y, g; maiuscula = piscando).
  *  - Reeds: cada mudanca (chave saiu/voltou) vai para POST /api/device/reeds,
  *    com fila e reenvio (mesmo event_id) se a API estiver fora do ar.
  *  - Sem resposta da API por 30 s com a porta aberta: fecha.
@@ -16,12 +19,10 @@
  * PINAGEM (ESP32 DevKit 38 pinos, WROOM-32)
  *  RC522 (3.3V): SS 5 | SCK 18 | MISO 19 | MOSI 23 | RST 22
  *  Ponte H:      IN1 16 | IN2 17 | PWM 4   (TB6612: STBY em 3.3V)
- *  Reeds:        chave 1 = 34 | 2 = 35 | 3 = 36 | 4 = 39
- *                (so entrada: resistor externo de 10k do pino ao 3.3V;
- *                 o outro fio do reed vai ao GND; ima perto = LOW = presente)
- *  LEDs (R / G): chave 1 = 32 / 33 | 2 = 25 / 26 | 3 = 27 / 14 | 4 = 13 / 21
- *                (resistor em serie em cada perna; azul nao usado;
- *                 amarelo = vermelho + verde ligados juntos)
+ *  Reeds:        chave 1 = 32 | 2 = 33 | 3 = 25 | 4 = 26
+ *                (resistor interno INPUT_PULLUP: um fio no pino, o outro no GND;
+ *                 ima perto = LOW = presente)
+ *  Micro (LEDs): TX = 27 (ligar no pino 0 / RX do Micro) + GND comum
  *  O reed N corresponde a chave com sensor_id = N no cadastro do site.
  */
 
@@ -41,16 +42,12 @@ const int PINO_SS = 5, PINO_RST = 22;
 const int PINO_IN1 = 16, PINO_IN2 = 17, PINO_PWM = 4;
 
 const int NUM_CHAVES = 4;
-const int PINOS_REED[NUM_CHAVES]  = {34, 35, 36, 39};
-const int PINOS_LED_R[NUM_CHAVES] = {32, 25, 27, 13};
-const int PINOS_LED_G[NUM_CHAVES] = {33, 26, 14, 21};
+const int PINOS_REED[NUM_CHAVES] = {32, 33, 25, 26};
 
-// false = LED de CATODO comum (terminal comum no GND, pino HIGH acende)
-// true  = LED de ANODO comum  (terminal comum no 3.3V, pino LOW acende)
-// Se no teste da partida os LEDs ficarem acesos quando deveriam estar
-// apagados (ou tudo estranho), troque este valor.
-const bool LED_ANODO_COMUM = false;
-const unsigned long PISCA_MS = 500;      // periodo completo do piscar
+const int PINO_TX_LEDS = 27;             // -> pino 0 (RX) do Arduino Micro
+const int PINO_RX_LEDS = 14;             // nao usado (so para a serial ter um pino valido)
+const long BAUD_LEDS = 9600;
+const unsigned long INTERVALO_LEDS_MS = 200;
 
 const unsigned long DEBOUNCE_MS = 80;    // filtro de trepidacao dos reeds
 const unsigned long REENVIO_REED_MS = 2000;
@@ -95,7 +92,7 @@ int filaIni = 0, filaTam = 0;
 unsigned long ultimoEnvioReed = 0;
 bool falhouReed = false;
 
-// LEDs (escritos pelo poll, lidos pela tarefa dos LEDs)
+// LEDs (escritos pelo poll, lidos pela tarefa que fala com o Micro)
 volatile uint8_t corLed[NUM_CHAVES];     // 0 apagado, 1 vermelho, 2 amarelo, 3 verde
 volatile bool piscaLed[NUM_CHAVES];
 
@@ -119,19 +116,12 @@ void moverPorta(bool abrir) {
   Serial.println(abrir ? "[PORTA] ABERTA" : "[PORTA] FECHADA");
 }
 
-// ---------- LEDs ----------
-const int LED_LIGADO = LED_ANODO_COMUM ? LOW : HIGH;
-const int LED_DESLIGADO = LED_ANODO_COMUM ? HIGH : LOW;
-
-void setLed(int i, bool vermelho, bool verde) {
-  digitalWrite(PINOS_LED_R[i], vermelho ? LED_LIGADO : LED_DESLIGADO);
-  digitalWrite(PINOS_LED_G[i], verde ? LED_LIGADO : LED_DESLIGADO);
-}
-
-// Roda em paralelo ao loop, entao o piscar nao trava durante chamadas HTTP ou motor.
+// ---------- LEDs (no Arduino Micro) ----------
+// Roda em paralelo ao loop, entao os LEDs nao travam durante chamadas HTTP ou motor.
+// Envia "L:xxxx\n" a cada 200 ms (tambem serve de sinal de vida para o Micro).
 void tarefaLeds(void*) {
   for (;;) {
-    bool fase = ((millis() / (PISCA_MS / 2)) % 2) == 0;
+    char linha[8] = {'L', ':', 'o', 'o', 'o', 'o', '\n', 0};
     for (int i = 0; i < NUM_CHAVES; i++) {
       uint8_t cor;
       bool pisca;
@@ -142,24 +132,13 @@ void tarefaLeds(void*) {
         cor = reedPresente[i] ? 3 : 1;
         pisca = false;
       }
-      bool aceso = !pisca || fase;
-      setLed(i, aceso && (cor == 1 || cor == 2), aceso && (cor == 2 || cor == 3));
+      char c = cor == 1 ? 'r' : cor == 2 ? 'y' : cor == 3 ? 'g' : 'o';
+      if (pisca && c != 'o') c = toupper(c);
+      linha[2 + i] = c;
     }
-    vTaskDelay(pdMS_TO_TICKS(20));
+    Serial1.print(linha);
+    vTaskDelay(pdMS_TO_TICKS(INTERVALO_LEDS_MS));
   }
-}
-
-// Mostra cada LED em vermelho, verde e depois todos em amarelo.
-void testeLeds() {
-  Serial.println("[LED] teste: vermelho, verde e amarelo");
-  for (int i = 0; i < NUM_CHAVES; i++) {
-    setLed(i, true, false);  delay(250);
-    setLed(i, false, true);  delay(250);
-    setLed(i, false, false);
-  }
-  for (int i = 0; i < NUM_CHAVES; i++) setLed(i, true, true);
-  delay(500);
-  for (int i = 0; i < NUM_CHAVES; i++) setLed(i, false, false);
 }
 
 void aplicarLeds(JsonArrayConst leds) {
@@ -376,12 +355,7 @@ void setup() {
   digitalWrite(PINO_IN2, LOW);
   digitalWrite(PINO_PWM, LOW);
 
-  for (int i = 0; i < NUM_CHAVES; i++) {
-    pinMode(PINOS_LED_R[i], OUTPUT);
-    pinMode(PINOS_LED_G[i], OUTPUT);
-    setLed(i, false, false);
-    pinMode(PINOS_REED[i], INPUT);        // 34/35/36/39: pull-up EXTERNO de 10k
-  }
+  for (int i = 0; i < NUM_CHAVES; i++) pinMode(PINOS_REED[i], INPUT_PULLUP);
 
   Serial.begin(115200);
   delay(500);
@@ -390,8 +364,6 @@ void setup() {
 
   prefs.begin("claviculario", false);
   contador = prefs.getUInt("cnt", 0);
-
-  testeLeds();
 
   if (FECHAR_AO_LIGAR) {
     Serial.println("[PORTA] posicionando em fechada");
@@ -408,6 +380,7 @@ void setup() {
     Serial.printf("[REED] chave %d: %s (partida)\n", i + 1, presente ? "PRESENTE" : "AUSENTE");
     enfileirarReed(i, presente);
   }
+  Serial1.begin(BAUD_LEDS, SERIAL_8N1, PINO_RX_LEDS, PINO_TX_LEDS);
   xTaskCreate(tarefaLeds, "leds", 3072, NULL, 1, NULL);
 
   SPI.begin(18, 19, 23, PINO_SS);

@@ -150,8 +150,8 @@ function view() {
             if (!k.present) return keyCard(k, { cls: asked ? 'done' : '', status: asked ? '✓ Retirada' : 'Retirada (não estava selecionada)', tone: asked ? 'ok' : 'warn' });
             return keyCard(k, asked ? { cls: 'selected', status: 'Pegue esta chave', tone: 'warn' } : { status: 'No claviculário' });
         });
-        return head('Porta aberta: pegue suas chaves', 'Ao terminar, toque em Encerrar e aproxime o cartão.')
-            + `<div class="grid">${cards.join('')}</div><div class="actions"><button data-mode="withdraw">Escolher outras</button><button data-mode="return">Devolver</button>${END}</div>`;
+        return head('A porta já está aberta', 'Pegue suas chaves. Ao terminar, toque em Encerrar e aproxime o cartão.')
+            + `<div class="grid">${cards.join('')}</div><div class="actions"><button data-mode="return">Devolver</button>${END}</div>`;
     }
 
     // Remove do carrinho o que deixou de estar disponível.
@@ -199,7 +199,10 @@ document.addEventListener('click', event => {
     } else if (mode) {
         selected.clear();
         send('/api/totem/mode', { mode });
-    } else if (action === 'take') send('/api/totem/take', { key_ids: [...selected] });
+    } else if (action === 'take') {
+        if (state.session.door === 'open') return showMessage('A porta já está aberta.');
+        send('/api/totem/take', { key_ids: [...selected] });
+    }
     else if (action === 'back') { closing = false; render(); }
     else if (action === 'end') {
         if (state.session.door === 'open') { closing = true; render(); }
