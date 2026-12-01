@@ -1,12 +1,12 @@
 /*
  * Claviculario - LEDs no Arduino Micro
  *
- * Recebe do ESP32, pelo pino 0 (RX), linhas de 7 caracteres:   L:xxxx\n
- * Cada x e o estado de um LED (chave 1 a 4):
+ * Recebe do ESP32, pelo pino 0 (RX), linhas:   L:xxx\n  (um 4o caractere e ignorado)
+ * Cada x e o estado de um LED (chave 1 a 3):
  *   o = apagado | r = vermelho | y = amarelo | g = verde
  *   maiuscula (R, Y, G) = a mesma cor PISCANDO
- * Exemplo: "L:gRYo" = chave 1 verde, chave 2 vermelha piscando,
- *          chave 3 amarela piscando, chave 4 apagada.
+ * Exemplo: "L:gRY" = chave 1 verde, chave 2 vermelha piscando,
+ *          chave 3 amarela piscando.
  *
  * Sem dados do ESP32 por 3 s (ou antes da primeira mensagem), todos os
  * LEDs piscam em AZUL: indica "sem comunicacao com o ESP32".
@@ -16,7 +16,7 @@
  * DIAGNOSTICO DE LIGACAO: no Monitor Serial (USB, 115200) envie a letra T.
  * Cada cor acende sozinha por 1,5 s e o Monitor diz qual cor DEVERIA ser.
  *
- * TESTE SEM O ESP32: no Monitor Serial, com "Nova linha", envie:  L:gryo
+ * TESTE SEM O ESP32: no Monitor Serial, com "Nova linha", envie:  L:gry
  *
  * LIGACAO (Arduino Micro, 5 V). Pernas, da esquerda para a direita:
  *   VERMELHO, COMUM, VERDE, AZUL
@@ -24,29 +24,28 @@
  *   LED 1: R=D2  G=D3  B=D4
  *   LED 2: R=D5  G=D6  B=D7
  *   LED 3: R=D8  G=D9  B=D10
- *   LED 4: R=D11 G=D12 B=A0
  *   Perna COMUM: catodo comum -> GND  |  anodo comum -> 5V
  *   ESP32 GPIO 27 (TX) -> pino 0 (RX) do Micro, e GND com GND.
  */
 
-const int NUM_LEDS = 4;
+const int NUM_LEDS = 3;
 
 // ================== AJUSTE AQUI ==================
 // false = catodo comum (perna comum no GND)
 // true  = anodo comum  (perna comum no 5V)
-//                                   LED1   LED2   LED3  LED4
-const bool ANODO_COMUM[NUM_LEDS] = { false, false, true, true };
+//                                   LED1   LED2   LED3
+const bool ANODO_COMUM[NUM_LEDS] = { false, true, false };
 // =================================================
 
-const int PINOS[NUM_LEDS][3] = { { 2, 3, 4 }, { 5, 6, 7 }, { 8, 9, 10 }, { 11, 12, A0 } };  // R, G, B
+const int PINOS[NUM_LEDS][3] = { { 2, 3, 4 }, { 5, 6, 7 }, { 8, 9, 10 } };  // R, G, B
 const unsigned long PISCA_MS = 500;                                                         // periodo completo do piscar
 const unsigned long SEM_DADOS_MS = 3000;
 
-char estado[NUM_LEDS] = { 'o', 'o', 'o', 'o' };
+char estado[NUM_LEDS] = { 'o', 'o', 'o' };
 unsigned long ultimoDado = 0;
 bool temDados = false;
 
-const char* NOMES[NUM_LEDS][3] = { { "D2", "D3", "D4" }, { "D5", "D6", "D7" }, { "D8", "D9", "D10" }, { "D11", "D12", "A0" } };
+const char* NOMES[NUM_LEDS][3] = { { "D2", "D3", "D4" }, { "D5", "D6", "D7" }, { "D8", "D9", "D10" } };
 const char* CANAIS[3] = { "VERMELHO", "VERDE", "AZUL" };
 
 char bufEsp[16], bufUsb[16];
@@ -100,7 +99,7 @@ void diagnostico() {
   Serial.println("--- fim ---");
 }
 
-// texto = os 4 caracteres depois de "L:"
+// texto = os caracteres depois de "L:"
 void aplicar(const char* texto) {
   for (int i = 0; i < NUM_LEDS; i++) {
     char c = texto[i];
@@ -114,7 +113,7 @@ void aplicar(const char* texto) {
 void tratarByte(char c, char* buf, uint8_t& n) {
   if (c == '\n') {
     buf[n] = 0;
-    if (n >= 6 && buf[0] == 'L' && buf[1] == ':') aplicar(buf + 2);
+    if (n >= 2 + NUM_LEDS && buf[0] == 'L' && buf[1] == ':') aplicar(buf + 2);
     n = 0;
   } else if (c != '\r') {
     if (n < 15) buf[n++] = c;
