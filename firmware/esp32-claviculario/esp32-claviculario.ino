@@ -4,12 +4,14 @@
  *  - Cartao lido: POST /api/device/card (a API abre ou encerra a sessao).
  *  - A cada 1 s: GET /api/device/poll. A porta segue o campo "door" e os
  *    LEDs seguem o campo "leds" (cor e piscar calculados pela API).
- *  - Os LEDs ficam no ARDUINO MICRO: o ESP32 manda a cor de cada LED por um
- *    fio serial (GPIO 27 -> pino 0 do Micro), a cada 200 ms, no formato
- *    "L:xxxo\n" (o = apagado, r, y, g; maiuscula = piscando).
+ *  - Os LEDs e o MOTOR da porta ficam no ARDUINO MICRO: o ESP32 manda, por um
+ *    fio serial (GPIO 27 -> pino 0 do Micro), a cada 200 ms, a linha
+ *    "L:xxxp\n": xxx = cor de cada LED (o = apagado, r, y, g; maiuscula =
+ *    piscando) e p = porta desejada (a = aberta, f = fechada).
+ *    O Micro move o motor sozinho.
  *  - Reeds: cada mudanca (chave saiu/voltou) vai para POST /api/device/reeds,
  *    com fila e reenvio (mesmo event_id) se a API estiver fora do ar.
- *  - Sem resposta da API por 30 s com a porta aberta: fecha.
+ *  - Sem resposta da API por 30 s com a porta aberta: pede para fechar.
  *  - Sem resposta da API: os LEDs mostram so verde (presente) ou vermelho
  *    (ausente) pelo reed, sem piscar.
  *
@@ -18,11 +20,11 @@
  *
  * PINAGEM (ESP32 DevKit 38 pinos, WROOM-32)
  *  RC522 (3.3V): SS 5 | SCK 18 | MISO 19 | MOSI 23 | RST 22
- *  Ponte H L298N: IN1 16 | IN2 17 | ENA 4  (tirar o jumper do ENA)
+ *  Ponte H:      agora no Arduino Micro (ver leds-micro.ino)
  *  Reeds:        chave 1 = 32 | 2 = 33 | 3 = 25
  *                (resistor interno INPUT_PULLUP: um fio no pino, o outro no GND;
  *                 ima perto = LOW = presente)
- *  Micro (LEDs): TX = 27 (ligar no pino 0 / RX do Micro) + GND comum
+ *  Micro (LEDs e motor): TX = 27 (ligar no pino 0 / RX do Micro) + GND comum
  *  O reed N corresponde a chave com sensor_id = N no cadastro do site.
  */
 
@@ -39,7 +41,6 @@
 const char* DEVICE_ID = "esp32-001";
 
 const int PINO_SS = 5, PINO_RST = 22;
-const int PINO_IN1 = 16, PINO_IN2 = 17, PINO_ENA = 4;
 
 const int NUM_CHAVES = 3;
 const int PINOS_REED[NUM_CHAVES] = {32, 33, 25};
@@ -53,11 +54,6 @@ const unsigned long DEBOUNCE_MS = 80;    // filtro de trepidacao dos reeds
 const unsigned long REENVIO_REED_MS = 2000;
 const int FILA_MAX = 16;                 // eventos de reed guardados se a API cair
 
-const unsigned long TEMPO_ABRIR_MS = 3601;
-const unsigned long TEMPO_FECHAR_MS = 4957;
-const int VELOCIDADE = 215;              // 0 a 255
-const bool INVERTER_MOTOR = false;       // true se abrir e fechar estiverem trocados
-const bool FECHAR_AO_LIGAR = false;      // manter false: ligue sempre com a porta fechada
 
 const unsigned long INTERVALO_POLL_MS = 1000;
 const unsigned long SEM_API_FECHA_MS = 30000;
@@ -68,7 +64,7 @@ const unsigned long REPETIDO_MS = 2000;
 MFRC522 rfid(PINO_SS, PINO_RST);
 Preferences prefs;
 
-bool portaAberta = false;
+volatile bool portaAberta = false;               // porta DESEJADA (o Micro executa)
 volatile bool apiOk = true;
 volatile bool ledsValidos = false;       // true quando o ultimo poll trouxe os LEDs
 uint32_t contador = 0;
@@ -96,32 +92,20 @@ bool falhouReed = false;
 volatile uint8_t corLed[NUM_CHAVES];     // 0 apagado, 1 vermelho, 2 amarelo, 3 verde
 volatile bool piscaLed[NUM_CHAVES];
 
-// ---------- motor ----------
-void girar(bool abrindo, unsigned long duracao) {
-  bool sentido = abrindo != INVERTER_MOTOR;
-  digitalWrite(PINO_IN1, sentido ? HIGH : LOW);
-  digitalWrite(PINO_IN2, sentido ? LOW : HIGH);
-  analogWrite(PINO_ENA, VELOCIDADE);
-  delay(duracao);
-  analogWrite(PINO_ENA, 0);
-  digitalWrite(PINO_IN1, LOW);
-  digitalWrite(PINO_IN2, LOW);
-}
-
+// ---------- porta ----------
+// O motor fica no Arduino Micro; aqui so se guarda o que se deseja.
 void moverPorta(bool abrir) {
   if (abrir == portaAberta) return;
-  Serial.println(abrir ? "[PORTA] abrindo..." : "[PORTA] fechando...");
-  girar(abrir, abrir ? TEMPO_ABRIR_MS : TEMPO_FECHAR_MS);
   portaAberta = abrir;
-  Serial.println(abrir ? "[PORTA] ABERTA" : "[PORTA] FECHADA");
+  Serial.println(abrir ? "[PORTA] pedido: ABRIR" : "[PORTA] pedido: FECHAR");
 }
 
 // ---------- LEDs (no Arduino Micro) ----------
-// Roda em paralelo ao loop, entao os LEDs nao travam durante chamadas HTTP ou motor.
-// Envia "L:xxxo\n" (a 4a posicao fica sempre apagada) a cada 200 ms (tambem serve de sinal de vida para o Micro).
+// Roda em paralelo ao loop, entao nao trava durante chamadas HTTP.
+// Envia "L:xxxp\n" a cada 200 ms (tambem serve de sinal de vida para o Micro).
 void tarefaLeds(void*) {
   for (;;) {
-    char linha[8] = {'L', ':', 'o', 'o', 'o', 'o', '\n', 0};
+    char linha[8] = {'L', ':', 'o', 'o', 'o', 'f', '\n', 0};
     for (int i = 0; i < NUM_CHAVES; i++) {
       uint8_t cor;
       bool pisca;
@@ -136,6 +120,7 @@ void tarefaLeds(void*) {
       if (pisca && c != 'o') c = toupper(c);
       linha[2 + i] = c;
     }
+    linha[5] = portaAberta ? 'a' : 'f';
     Serial1.print(linha);
     vTaskDelay(pdMS_TO_TICKS(INTERVALO_LEDS_MS));
   }
@@ -348,13 +333,6 @@ void cuidarLeitor() {
 
 // ---------- principal ----------
 void setup() {
-  pinMode(PINO_IN1, OUTPUT);
-  pinMode(PINO_IN2, OUTPUT);
-  pinMode(PINO_ENA, OUTPUT);
-  digitalWrite(PINO_IN1, LOW);
-  digitalWrite(PINO_IN2, LOW);
-  digitalWrite(PINO_ENA, LOW);
-
   for (int i = 0; i < NUM_CHAVES; i++) pinMode(PINOS_REED[i], INPUT_PULLUP);
 
   Serial.begin(115200);
@@ -364,11 +342,6 @@ void setup() {
 
   prefs.begin("claviculario", false);
   contador = prefs.getUInt("cnt", 0);
-
-  if (FECHAR_AO_LIGAR) {
-    Serial.println("[PORTA] posicionando em fechada");
-    girar(false, TEMPO_FECHAR_MS);
-  }
 
   // Estado inicial dos reeds: informa a API (repeticoes nao geram mudanca).
   delay(100);
